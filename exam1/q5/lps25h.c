@@ -1,6 +1,12 @@
 /*
  * lps25h : I2C driver for the ST LPS25H temperature sensor.
- * Reading /dev/lps25h returns the temperature in degrees Celsius.
+ *
+ * The temperature is exported through two interfaces:
+ *  - hwmon (standard): /sys/class/hwmon/hwmonX/temp1_input, milli-degC
+ *  - /dev/lps25h      : human readable value in degC
+ *
+ * The driver only reads the sensor. The fan policy lives in user space
+ * (fanctl), so the future fan controller does not depend on this chip.
  */
 #include <linux/kernel.h>
 #include <linux/module.h>
@@ -9,6 +15,7 @@
 #include <linux/miscdevice.h>
 #include <linux/uaccess.h>
 #include <linux/mutex.h>
+#include <linux/hwmon.h>
 
 MODULE_DESCRIPTION("lps25h temperature sensor");
 MODULE_AUTHOR("Amr Bensalah");
@@ -33,8 +40,10 @@ static int lps25h_read_temp(struct lps25h *st, int *temp_mc)
 	int ret;
 	s16 raw;
 
+	mutex_lock(&st->lock);
 	ret = i2c_smbus_read_word_data(st->client,
 				       LPS25H_TEMP_OUT_L | LPS25H_AUTOINC);
+	mutex_unlock(&st->lock);
 	if (ret < 0)
 		return ret;
 
@@ -43,6 +52,51 @@ static int lps25h_read_temp(struct lps25h *st, int *temp_mc)
 	*temp_mc = 42500 + (int)raw * 1000 / 480;
 	return 0;
 }
+
+/* ---------- hwmon interface ---------- */
+
+static umode_t lps25h_hwmon_is_visible(const void *data,
+				       enum hwmon_sensor_types type,
+				       u32 attr, int channel)
+{
+	if (type == hwmon_temp && attr == hwmon_temp_input)
+		return 0444;
+	return 0;
+}
+
+static int lps25h_hwmon_read(struct device *dev,
+			     enum hwmon_sensor_types type,
+			     u32 attr, int channel, long *val)
+{
+	struct lps25h *st = dev_get_drvdata(dev);
+	int temp_mc, ret;
+
+	if (type != hwmon_temp || attr != hwmon_temp_input)
+		return -EOPNOTSUPP;
+
+	ret = lps25h_read_temp(st, &temp_mc);
+	if (ret)
+		return ret;
+	*val = temp_mc;
+	return 0;
+}
+
+static const struct hwmon_ops lps25h_hwmon_ops = {
+	.is_visible = lps25h_hwmon_is_visible,
+	.read       = lps25h_hwmon_read,
+};
+
+static const struct hwmon_channel_info * const lps25h_hwmon_info[] = {
+	HWMON_CHANNEL_INFO(temp, HWMON_T_INPUT),
+	NULL
+};
+
+static const struct hwmon_chip_info lps25h_chip_info = {
+	.ops  = &lps25h_hwmon_ops,
+	.info = lps25h_hwmon_info,
+};
+
+/* ---------- /dev/lps25h interface ---------- */
 
 static ssize_t lps25h_read(struct file *file, char __user *buf,
 			   size_t count, loff_t *ppos)
@@ -56,9 +110,7 @@ static ssize_t lps25h_read(struct file *file, char __user *buf,
 	if (*ppos > 0)
 		return 0;			/* end of file */
 
-	mutex_lock(&st->lock);
 	ret = lps25h_read_temp(st, &temp_mc);
-	mutex_unlock(&st->lock);
 	if (ret)
 		return ret;
 
@@ -83,9 +135,12 @@ static const struct file_operations lps25h_fops = {
 	.read  = lps25h_read,
 };
 
+/* ---------- probe / remove ---------- */
+
 static int lps25h_probe(struct i2c_client *client)
 {
 	struct device *dev = &client->dev;
+	struct device *hwmon;
 	struct lps25h *st;
 	int ret;
 
@@ -113,6 +168,17 @@ static int lps25h_probe(struct i2c_client *client)
 	if (ret < 0)
 		return dev_err_probe(dev, ret, "cannot power up\n");
 
+	i2c_set_clientdata(client, st);
+
+	/* standard interface: hwmon */
+	hwmon = devm_hwmon_device_register_with_info(dev, "lps25h", st,
+						     &lps25h_chip_info, NULL);
+	if (IS_ERR(hwmon))
+		return dev_err_probe(dev, PTR_ERR(hwmon),
+				     "cannot register hwmon\n");
+	dev_info(dev, "hwmon device %s registered\n", dev_name(hwmon));
+
+	/* simple interface: /dev/lps25h */
 	st->misc.minor  = MISC_DYNAMIC_MINOR;
 	st->misc.name   = "lps25h";
 	st->misc.fops   = &lps25h_fops;
@@ -122,7 +188,6 @@ static int lps25h_probe(struct i2c_client *client)
 	if (ret)
 		return ret;
 
-	i2c_set_clientdata(client, st);
 	dev_info(dev, "/dev/lps25h created\n");
 	return 0;
 }
